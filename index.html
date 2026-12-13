@@ -350,14 +350,104 @@
 </main>
 
 <script>
-  // ====== 已配置为你的 Supabase Project URL 和 Publishable Key ======
+ // ====== 已配置为你的 Supabase Project URL 和 Publishable Key ======
   const SUPABASE_URL = "https://trxljyzqabrmcauwhzzq.supabase.co";
   const SUPABASE_KEY = "sb_publishable_Oyo6G3Yl3mkoFokcC85nVA_bP2l2NU8";
+  const MODEL_URL = "https://trxljyzqabrmcauwhzzq.supabase.co/storage/v1/object/public/gallery/adain_nst.onnx";
   // ==================================================================
 
   const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
   let ortSession = null;
+  let modelLoadingPromise = null;
   let hasGenerated = false;
+
+  // 1. 带浏览器本地缓存 + 实时下载进度条的模型获取函数
+  async function fetchModelWithCache(url, onProgress) {
+    const cacheName = 'aurastyle-model-v1';
+    if ('caches' in window) {
+      const cache = await caches.open(cacheName);
+      const cached = await cache.match(url);
+      if (cached) {
+        onProgress(100, true);
+        return await cached.arrayBuffer();
+      }
+    }
+
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`模型下载失败 (${response.status})`);
+    const contentLength = +response.headers.get('Content-Length') || 29000000;
+    const reader = response.body.getReader();
+    let received = 0;
+    const chunks = [];
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      const pct = Math.min(99, Math.round((received / contentLength) * 100));
+      onProgress(pct, false);
+    }
+
+    const blob = new Blob(chunks);
+    const buffer = await blob.arrayBuffer();
+
+    // 存入浏览器本地缓存，下次刷新秒开
+    if ('caches' in window) {
+      try {
+        const cache = await caches.open(cacheName);
+        await cache.put(url, new Response(buffer.slice(0)));
+      } catch (e) { /* 忽略隐私模式缓存限制 */ }
+    }
+    onProgress(100, false);
+    return buffer;
+  }
+
+  // 2. 页面打开即静默预加载模型，并优先启用 WebGL 显卡加速
+  function initModelSession() {
+    if (ortSession) return Promise.resolve(ortSession);
+    if (modelLoadingPromise) return modelLoadingPromise;
+
+    const status = document.getElementById('statusText');
+    const dot = document.getElementById('statusDot');
+    dot.classList.add('busy');
+
+    modelLoadingPromise = (async () => {
+      try {
+        ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.0/dist/";
+        ort.env.wasm.numThreads = 1;
+
+        const modelBuffer = await fetchModelWithCache(MODEL_URL, (pct, fromCache) => {
+          status.textContent = fromCache
+            ? "已从浏览器本地缓存读取模型，正在初始化推理引擎..."
+            : `正在预加载风格迁移模型：${pct}%（首次加载后将自动缓存在本地）...`;
+        });
+
+        status.textContent = "正在编译神经网络计算图（优先启用 GPU 加速）...";
+        try {
+          ortSession = await ort.InferenceSession.create(modelBuffer, { executionProviders: ['webgl', 'wasm'] });
+        } catch (e) {
+          ortSession = await ort.InferenceSession.create(modelBuffer, { executionProviders: ['wasm'] });
+        }
+
+        status.textContent = "引擎就绪 · 模型已加载至本地内存，点击“开始风格迁移”即可生成";
+        dot.classList.remove('busy');
+        return ortSession;
+      } catch (err) {
+        modelLoadingPromise = null;
+        dot.classList.remove('busy');
+        status.textContent = "模型加载失败：" + err.message;
+        throw err;
+      }
+    })();
+
+    return modelLoadingPromise;
+  }
+
+  // 页面加载完自动触发后台预加载
+  window.addEventListener('DOMContentLoaded', () => {
+    initModelSession().catch(() => {});
+  });
 
   function switchTab(id, btn) {
     document.querySelectorAll('.tab-panel').forEach(el => el.classList.remove('active'));
@@ -368,7 +458,9 @@
   }
 
   function loadPreset(imgId, src, btn) {
-    document.getElementById(imgId).src = src;
+    const img = document.getElementById(imgId);
+    img.removeAttribute('src');
+    img.src = src;
     btn.parentElement.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
     btn.classList.add('active');
   }
@@ -412,13 +504,11 @@
     btn.disabled = true;
     dot.classList.add('busy');
     try {
-      if (!ortSession) {
-        status.textContent = "首次运行：正在从云端加载 adain_nst.onnx 模型（约 28MB）...";
-        ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.0/dist/";
-        ort.env.wasm.numThreads = 1;
-        ortSession = await ort.InferenceSession.create('https://trxljyzqabrmcauwhzzq.supabase.co/storage/v1/object/public/gallery/adain_nst.onnx', { executionProviders: ['wasm'] });
-      }
-      status.textContent = "正在浏览器本地执行 AdaIN 前向推理...";
+      const session = await initModelSession();
+      status.textContent = "正在执行 AdaIN 前向风格迁移...";
+      // 让出 20ms 渲染帧，保证状态栏文字先刷新出来
+      await new Promise(r => setTimeout(r, 20));
+
       const t0 = performance.now();
       const maxDim = parseInt(document.getElementById('sizeSelect').value);
       const cTensor = imageToTensor(document.getElementById('contentImg'), maxDim);
@@ -426,7 +516,7 @@
       const alphaVal = parseFloat(document.getElementById('alphaSlider').value);
       const aTensor = new ort.Tensor('float32', new Float32Array([alphaVal]), [1]);
 
-      const results = await ortSession.run({ content: cTensor, style: sTensor, alpha: aTensor });
+      const results = await session.run({ content: cTensor, style: sTensor, alpha: aTensor });
       const out = results.output;
       const [, , oh, ow] = out.dims;
       const canvas = document.getElementById('outCanvas');
@@ -442,7 +532,7 @@
       ctx.putImageData(imgData, 0, 0);
       hasGenerated = true;
       const ms = (performance.now() - t0).toFixed(0);
-      status.textContent = `渲染完成 · 尺寸 ${ow}×${oh} · 浏览器端耗时 ${ms} ms（α = ${alphaVal.toFixed(2)}）`;
+      status.textContent = `渲染完成 · 尺寸 ${ow}×${oh} · 耗时 ${ms} ms（α = ${alphaVal.toFixed(2)}）`;
     } catch (err) {
       status.textContent = "运行出错：" + err.message;
       console.error(err);
